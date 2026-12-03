@@ -275,14 +275,14 @@ jobs:
               return "\n".join(lines)
 
 
-          def finish(status, **extra):
+          def finish(status, exit_code=0, **extra):
               payload = {"status": status, "generated_at": now(), "handle": HANDLE, "model": MODEL}
               payload.update(extra)
               write_json("run.json", payload)
               log("STATUS: " + status)
               if extra.get("say"):
                   log(clean(extra["say"]))
-              return 0
+              return exit_code
 
 
           def main():
@@ -347,14 +347,17 @@ jobs:
 
               if chars > MAX_STATEMENT_CHARS:
                   rcode, rdata = release(lease_id, "too_hard")
+                  ok = isinstance(rcode, int) and 200 <= rcode < 300
                   return finish(
-                      "released-too-hard",
+                      "released-too-hard" if ok else "release-failed",
+                      exit_code=0 if ok else 1,
                       gap=gap_id,
                       lease=lease_id,
                       statement_chars=chars,
                       release_http=rcode,
                       release_answer=rdata,
-                      say="statement is %d chars (> %d): released as too_hard" % (chars, MAX_STATEMENT_CHARS),
+                      say="statement is %d chars (> %d): %s"
+                      % (chars, MAX_STATEMENT_CHARS, "released as too_hard" if ok else "release as too_hard FAILED"),
                   )
 
               write_text("draft.md", draft_outline(gap, lease, source))
@@ -381,8 +384,13 @@ jobs:
                   break
 
               write_json("beats.json", beats)
+              if stop == "beat-error":
+                  exit_code = 1
+              else:
+                  exit_code = 0
               return finish(
                   "drafted" if stop is None else "stopped-" + stop,
+                  exit_code=exit_code,
                   gap=gap_id,
                   lease=lease_id,
                   statement_chars=chars,
