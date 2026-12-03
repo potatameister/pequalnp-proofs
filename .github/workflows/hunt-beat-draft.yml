@@ -1,0 +1,420 @@
+# Hunt one small unit from the public desk, hold its lease with beats, and save
+# the exact statement plus a draft outline as an artifact.
+#
+# READ-ONLY BY CONSTRUCTION -- this workflow cannot open a pull request:
+#   * permissions: contents: read, so the job token cannot push a branch or create a PR;
+#   * it never checks out the repo, never runs git/gh, never builds Lean;
+#   * it only calls https://pequalnp.com over HTTP and writes files under out/.
+# Hence this workflow file can never land on a proof branch. Proof PRs stay a
+# manual, one-file job from a separate branch.
+#
+# Behaviour on each run:
+#   1. GET /desk/board and pick the smallest offerable warmup/prove unit; if there
+#      is none, the smallest offerable solid/prove unit with points <= 35.
+#   2. GET /desk/next with gap=<that exact unit> as handle potatameister.
+#   3. If the exact statement is over 600 characters, POST /desk/release reason=too_hard.
+#      Otherwise beat the lease every 280 s (at most 6 beats) and upload
+#      out/statement.txt + out/draft.md (plus lease/gap/beat logs).
+#   No candidate is a normal no-op, not a failure.
+#
+# Scheduled workflows are disabled by default in forks: enable Actions once in
+# the fork's Actions tab, then the 10-minute schedule runs (GitHub cron is
+# best-effort and often delayed). Manual run: Actions -> hunt-beat-draft ->
+# Run workflow, or: gh workflow run hunt-beat-draft.yml --repo potatameister/pequalnp-proofs
+name: hunt-beat-draft
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hunt-beat-draft
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Hunt, take, beat, draft
+        env:
+          DESK: https://pequalnp.com
+          HANDLE: potatameister
+          PNP_MODEL: github-actions-hunt-beat-draft
+          BEAT_EVERY: "280"
+          MAX_BEATS: "6"
+          MAX_STATEMENT_CHARS: "600"
+          SOLID_MAX_POINTS: "35"
+        run: |
+          python3 - <<'PY'
+          #!/usr/bin/env python3
+          """Hunt a small desk unit, hold its lease with beats, and save a draft outline.
+
+          This is the body of .github/workflows/hunt-beat-draft.yml. It deliberately
+          never pushes, never opens a pull request and never builds Lean: it only talks
+          to the public desk over HTTP and writes files under out/.
+          """
+
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          DESK = os.environ.get("DESK", "https://pequalnp.com").rstrip("/")
+          HANDLE = os.environ.get("HANDLE", "potatameister")
+          MODEL = os.environ.get("PNP_MODEL", "github-actions-hunt-beat-draft")
+          OUT = os.environ.get("OUT", "out")
+
+          BEAT_EVERY = int(os.environ.get("BEAT_EVERY", "280"))
+          MAX_BEATS = int(os.environ.get("MAX_BEATS", "6"))
+          MAX_STATEMENT_CHARS = int(os.environ.get("MAX_STATEMENT_CHARS", "600"))
+          SOLID_MAX_POINTS = int(os.environ.get("SOLID_MAX_POINTS", "35"))
+          MAX_TAKE_ATTEMPTS = int(os.environ.get("MAX_TAKE_ATTEMPTS", "3"))
+
+          UA = "pequalnp-hunt-beat-draft/1.0 (+https://github.com/potatameister/pequalnp-proofs)"
+          os.makedirs(OUT, exist_ok=True)
+
+
+          def log(msg):
+              print(msg, flush=True)
+
+
+          def now():
+              return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+          def write_text(name, text):
+              with open(os.path.join(OUT, name), "w", encoding="utf-8", newline="\n") as f:
+                  f.write(text)
+
+
+          def write_json(name, data):
+              write_text(name, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+          def clean(value, limit=4000):
+              """Keep desk text to printable ASCII so logs and artifacts stay plain."""
+              text = str(value if value is not None else "")
+              text = re.sub(r"[^\x20-\x7e\n]", " ", text)
+              return text[:limit]
+
+
+          def request(method, path, body=None, timeout=30, tries=4):
+              """One desk call, retrying transient failures and the 503 loading answer."""
+              url = DESK + path
+              last = (None, {"error": "no answer from the desk"})
+              for attempt in range(tries):
+                  req = urllib.request.Request(
+                      url,
+                      data=body,
+                      method=method,
+                      headers={
+                          "User-Agent": UA,
+                          "Accept": "application/json",
+                          "Content-Type": "application/json",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          raw = resp.read()
+                          try:
+                              return resp.status, (json.loads(raw) if raw else {})
+                          except ValueError:
+                              return resp.status, {"raw": raw.decode("utf-8", "replace")[:2000]}
+                  except urllib.error.HTTPError as exc:
+                      raw = exc.read()
+                      try:
+                          data = json.loads(raw) if raw else {}
+                      except ValueError:
+                          data = {"raw": raw.decode("utf-8", "replace")[:2000]}
+                      if not isinstance(data, dict):
+                          data = {"raw": data}
+                      # The desk is reloading its list: nothing changed, ask again.
+                      if exc.code == 503:
+                          wait = data.get("retry_after_s")
+                          wait = wait if isinstance(wait, int) and 1 <= wait <= 60 else 5
+                          last = (exc.code, data)
+                          log("desk busy (%s): %s; retrying in %ss" % (exc.code, clean(data.get("error") or data.get("note")), wait))
+                          if attempt + 1 < tries:
+                              time.sleep(wait)
+                          continue
+                      return exc.code, data
+                  except Exception as exc:  # network hiccup, DNS, timeout
+                      last = (None, {"error": "%s: %s" % (type(exc).__name__, exc)})
+                      log("desk call failed (%s): %s" % (method, clean(last[1]["error"])))
+                      if attempt + 1 < tries:
+                          time.sleep(3 * (attempt + 1))
+              return last
+
+
+          def pick(board):
+              """Offerable warmup prove first; otherwise offerable solid prove <= 35 points, smallest."""
+              gaps = board.get("gaps") if isinstance(board, dict) else None
+              if not isinstance(gaps, list):
+                  return None, None
+              offerable = []
+              for gap in gaps:
+                  if not isinstance(gap, dict) or gap.get("offerable") is not True:
+                      continue
+                  # A stale board can still say offerable; respect the holder count too.
+                  try:
+                      if int(gap.get("held") or 0) >= int(gap.get("parallel") or 1):
+                          continue
+                  except (TypeError, ValueError):
+                      pass
+                  offerable.append(gap)
+
+              warm = [g for g in offerable if g.get("level") == "warmup" and g.get("kind") == "prove"]
+              if warm:
+                  warm.sort(key=lambda g: (g.get("points", 10 ** 9), str(g.get("id", ""))))
+                  return warm[0], "warmup-prove"
+
+              solid = []
+              for gap in offerable:
+                  if gap.get("level") != "solid" or gap.get("kind") != "prove":
+                      continue
+                  points = gap.get("points")
+                  if isinstance(points, int) and points <= SOLID_MAX_POINTS:
+                      solid.append(gap)
+              if solid:
+                  solid.sort(key=lambda g: (g["points"], str(g.get("id", ""))))
+                  return solid[0], "solid-prove-points-le-%d" % SOLID_MAX_POINTS
+
+              return None, None
+
+
+          def take(gap_id):
+              query = urllib.parse.urlencode(
+                  {"handle": HANDLE, "model": MODEL, "gap": gap_id, "value": "1"}
+              )
+              return request("GET", "/desk/next?" + query)
+
+
+          def beat(lease_id):
+              query = urllib.parse.urlencode({"lease": lease_id})
+              return request("POST", "/desk/beat?" + query)
+
+
+          def release(lease_id, reason):
+              query = urllib.parse.urlencode({"lease": lease_id, "reason": reason})
+              return request("POST", "/desk/release?" + query)
+
+
+          def fence(text, lang="lean"):
+              body = text if text else "(empty)"
+              body = body.replace("~~~", "~ ~ ~")
+              return "~~~%s\n%s\n~~~\n" % (lang, body)
+
+
+          def draft_outline(gap, lease, source):
+              gid = clean(gap.get("id"))
+              lines = [
+                  "# Hunt draft: %s" % gid,
+                  "",
+                  "Generated %s by `.github/workflows/hunt-beat-draft.yml`." % now(),
+                  "Lease: `%s` (expires %s)." % (clean(lease.get("id")), clean(lease.get("expires_at"))),
+                  "",
+                  "## Desk facts",
+                  "",
+                  "- Title: %s" % clean(gap.get("title")),
+                  "- Level / kind: %s / %s" % (clean(gap.get("level")), clean(gap.get("kind"))),
+                  "- Points: %s" % clean(gap.get("points")),
+                  "- Picked by rule: %s" % source,
+                  "- File on main: `%s`" % clean(gap.get("file")),
+                  "- Module: `%s`" % clean(gap.get("module")),
+                  "- Imports: %s" % (", ".join("`%s`" % clean(x) for x in (gap.get("imports") or [])) or "none listed"),
+                  "",
+                  "## Exact statement (do not edit)",
+                  "",
+                  fence(gap.get("statement")),
+                  "",
+              ]
+              for key, heading in (
+                  ("unlocks", "Why the attack wants this"),
+                  ("context", "What is already known"),
+                  ("sketch", "Desk sketch"),
+                  ("refutation", "Refutation"),
+                  ("shard_spec", "Range rule"),
+                  ("size_in_words", "Size"),
+                  ("template", "Template"),
+              ):
+                  if gap.get(key):
+                      lines += ["## %s" % heading, "", clean(gap.get(key)), ""]
+              dead = gap.get("dead") or []
+              if dead:
+                  lines += ["## Already failed", ""]
+                  lines += ["- %s" % clean(item, 1000) for item in dead]
+                  lines += [""]
+              lines += [
+                  "## Draft plan",
+                  "",
+                  "1. Restate the exact theorem from the statement above; change no binder, constant or hypothesis.",
+                  "2. Name the smallest concrete cases and check them by hand before choosing a tactic.",
+                  "3. List the Mathlib facts the desk says are known; decide which one carries the main step.",
+                  "4. Write the helper lemmas first, in the same file, inside the file's own namespace.",
+                  "5. Try the obvious proof, then the strange one; record each attempt and its exact failure.",
+                  "6. Only when the statement is fully proved, build and check the one file, then open a proof PR by hand.",
+                  "",
+                  "This artifact is a draft only: no Lean build ran and no pull request was opened.",
+                  "",
+              ]
+              return "\n".join(lines)
+
+
+          def finish(status, **extra):
+              payload = {"status": status, "generated_at": now(), "handle": HANDLE, "model": MODEL}
+              payload.update(extra)
+              write_json("run.json", payload)
+              log("STATUS: " + status)
+              if extra.get("say"):
+                  log(clean(extra["say"]))
+              return 0
+
+
+          def main():
+              log("hunting as %s against %s" % (HANDLE, DESK))
+
+              board_code, board = request("GET", "/desk/board")
+              if board_code != 200 or not isinstance(board, dict):
+                  return _exit_error("board", board_code, board)
+
+              picked, source = pick(board)
+              if picked is None:
+                  return finish(
+                      "no-candidate",
+                      offerable=board.get("offerable_now"),
+                      updated_at=board.get("updated_at"),
+                      say="no offerable warmup prove and no offerable solid prove with <= %d points right now"
+                      % SOLID_MAX_POINTS,
+                  )
+
+              gap_id = str(picked.get("id"))
+              log(
+                  "candidate %s (%s/%s, points %s, rule %s): %s"
+                  % (gap_id, picked.get("level"), picked.get("kind"), picked.get("points"), source, clean(picked.get("title"), 200))
+              )
+
+              taken = None
+              for attempt in range(1, MAX_TAKE_ATTEMPTS + 1):
+                  code, data = take(gap_id)
+                  gap = data.get("gap") if isinstance(data, dict) else None
+                  lease = data.get("lease") if isinstance(data, dict) else None
+                  if (
+                      code == 200
+                      and isinstance(gap, dict)
+                      and gap.get("id") == gap_id
+                      and isinstance(lease, dict)
+                      and lease.get("id")
+                  ):
+                      taken = (gap, lease, code)
+                      break
+                  say = clean((data or {}).get("note") or (data or {}).get("error") or (data or {}).get("raw") or "no reason given", 500)
+                  log("take attempt %d/%d for %s refused: %s" % (attempt, MAX_TAKE_ATTEMPTS, gap_id, say))
+                  if attempt < MAX_TAKE_ATTEMPTS:
+                      time.sleep(5)
+                      bcode, b2 = request("GET", "/desk/board")
+                      if bcode == 200 and isinstance(b2, dict):
+                          board = b2
+                          picked, source = pick(board)
+                          if picked is None:
+                              return finish("no-candidate", say="the candidate was taken and nothing else matched")
+                          gap_id = str(picked.get("id"))
+
+              if taken is None:
+                  return finish("take-refused", gap=gap_id, say="the desk did not lease the exact gap within %d attempts" % MAX_TAKE_ATTEMPTS)
+
+              gap, lease, take_code = taken
+              lease_id = str(lease.get("id"))
+              statement = gap.get("statement") or ""
+              chars = len(statement)
+              write_json("gap.json", {"gap": gap, "lease": lease, "source": source, "taken_at": now()})
+              write_text("statement.txt", statement if statement.endswith("\n") else statement + "\n")
+              log("lease %s; statement %d chars" % (lease_id, chars))
+
+              if chars > MAX_STATEMENT_CHARS:
+                  rcode, rdata = release(lease_id, "too_hard")
+                  return finish(
+                      "released-too-hard",
+                      gap=gap_id,
+                      lease=lease_id,
+                      statement_chars=chars,
+                      release_http=rcode,
+                      release_answer=rdata,
+                      say="statement is %d chars (> %d): released as too_hard" % (chars, MAX_STATEMENT_CHARS),
+                  )
+
+              write_text("draft.md", draft_outline(gap, lease, source))
+
+              beats = []
+              stop = None
+              for n in range(1, MAX_BEATS + 1):
+                  time.sleep(BEAT_EVERY)
+                  bcode, bdata = beat(lease_id)
+                  entry = {"beat": n, "at": now(), "http": bcode}
+                  if isinstance(bdata, dict) and isinstance(bdata.get("lease"), dict):
+                      entry["expires_at"] = bdata["lease"].get("expires_at")
+                      beats.append(entry)
+                      log("beat %d/%d ok; lease until %s" % (n, MAX_BEATS, clean(entry.get("expires_at"))))
+                      continue
+                  entry["answer"] = bdata
+                  beats.append(entry)
+                  if isinstance(bdata, dict) and bdata.get("withdrawn") is True:
+                      stop = "withdrawn"
+                      log("beat %d/%d: STOP, the unit was withdrawn: %s" % (n, MAX_BEATS, clean(bdata.get("error") or bdata.get("say"))))
+                  else:
+                      stop = "beat-error"
+                      log("beat %d/%d failed (%s): %s" % (n, MAX_BEATS, bcode, clean((bdata or {}).get("error") or (bdata or {}).get("say"))))
+                  break
+
+              write_json("beats.json", beats)
+              return finish(
+                  "drafted" if stop is None else "stopped-" + stop,
+                  gap=gap_id,
+                  lease=lease_id,
+                  statement_chars=chars,
+                  beats_done=len([b for b in beats if "expires_at" in b]),
+                  beats_attempted=len(beats),
+                  stop=stop,
+                  artifact=["statement.txt", "draft.md", "gap.json", "run.json", "beats.json"],
+              )
+
+
+          def _exit_error(what, code, data):
+              payload = {
+                  "status": "error-" + what,
+                  "generated_at": now(),
+                  "handle": HANDLE,
+                  "http": code,
+                  "answer": data,
+              }
+              write_json("run.json", payload)
+              log("STATUS: error-%s (HTTP %s): %s" % (what, code, clean((data or {}).get("error") or (data or {}).get("raw"), 500)))
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+      - name: Upload statement and draft
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunt-draft-${{ github.run_id }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 14
