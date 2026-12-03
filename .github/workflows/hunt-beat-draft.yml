@@ -17,15 +17,12 @@
 #      out/statement.txt + out/draft.md (plus lease/gap/beat logs).
 #   No candidate is a normal no-op, not a failure.
 #
-# Scheduled workflows are disabled by default in forks: enable Actions once in
-# the fork's Actions tab, then the 10-minute schedule runs (GitHub cron is
-# best-effort and often delayed). Manual run: Actions -> hunt-beat-draft ->
+# Scheduled cloud hunts are disabled on purpose; manual dispatch only.
+# Manual run: Actions -> hunt-beat-draft ->
 # Run workflow, or: gh workflow run hunt-beat-draft.yml --repo potatameister/pequalnp-proofs
 name: hunt-beat-draft
 
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
